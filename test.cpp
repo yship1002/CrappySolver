@@ -1,14 +1,11 @@
 #include "src/Algo.h"
 #include "src/BBNode.h"
-#include <type_traits>
-// Include ONLY the model you want to run (and set MODEL_TYPE below to match).
+#include <fstream>
+#include <string>
+// The model is chosen at run time (see the usage message in main).
 #include <Crappy_Fuzzy_Problem_Library/Ex722.h>
-// #include <Crappy_Fuzzy_Problem_Library/ProcessModel.h>
-// #include <Crappy_Fuzzy_Problem_Library/Ex844.h>
-// #include <Crappy_Fuzzy_Problem_Library/CrudeModel.h>
-// #include <Crappy_Fuzzy_Problem_Library/CHPModel.h>
-// #include <Crappy_Fuzzy_Problem_Library/EDUnits.h>
-// #include <Crappy_Fuzzy_Problem_Library/EDUnits_nocp.h>
+#include <Crappy_Fuzzy_Problem_Library/ProcessModel.h>
+#include <Crappy_Fuzzy_Problem_Library/Ex844.h>
 #include <cereal/types/vector.hpp>
 #include <cereal/types/utility.hpp>   // <-- THIS is the important one
 #include <cereal/types/string.hpp>
@@ -24,15 +21,13 @@ int insideAlgo::ubd_calculation_count=0;
 double insideAlgo::ubd_calculation_time=0;
 int BBHeuristic::refresh_meter=0;
 int BBNode::node_counter=0;
+double outsideAlgo::refit_time=0;
+int outsideAlgo::refit_count=0;
 
 // ============================ USER CONFIG (edit only this block) ============================
-using MODEL_TYPE = Ex722Model;   // must match the included header (Ex722Model, ProcessModel, Ex844Model, CrudeModel, CHPModel, EDUnits, EDUnits_nocp)
-constexpr int       NUM_SCENARIOS = 5;    // ignored for models without a scenario-count argument. max: Ex722 20, Process 40, Ex844 20, CHP 8
 constexpr UBDSolver UBD_SOLVER    = UBDSolver::GUROBI;
 constexpr bool      UBD_ROOT_ONLY = true;     // true: inner UBD solve at the root only (UBD_EVERY_K_NODES ignored); false: also every k-th child node
 constexpr int       UBD_EVERY_K_NODES = 10;   // inner Ipopt/Gurobi UBD solve at the root and every k-th child node (1 = every node)
-constexpr double    TOLERANCE     = 92.5;     // absolute gap (1% of |UBD|)
-constexpr double    PROVIDED_UBD  = -92551.4;   // known best objective for the config above (Ex722 5 scenarios, original equality instance)
 // =============================================================================================
 
 int main(int argc, char* argv[]) {
@@ -45,12 +40,31 @@ int main(int argc, char* argv[]) {
     //Edunits:58240 (58216.75904279342+13.16696553855068+10.649036512259626)
     //edunits_nocp:56844
 
+    // usage: test <ex844|process|ex722> <scenarios> <provided UBD> <absolute tolerance> [records.json]
+    //        test <ex844|process|ex722> <scenarios> solve        (centralized Gurobi solve, prints the reference UBD)
+    if (argc<4 || (std::string(argv[3])!="solve" && argc<5)){
+        std::cerr<<"usage: "<<argv[0]<<" <ex844|process|ex722> <scenarios> <UBD> <tolerance> [records.json]\n"
+                 <<"       "<<argv[0]<<" <ex844|process|ex722> <scenarios> solve"<<std::endl;
+        return 1;
+    }
+    const std::string name=argv[1];
+    const int num_scenarios=std::stoi(argv[2]);
     Ipopt::SmartPtr<STModel> model;
-    if constexpr (std::is_constructible_v<MODEL_TYPE, BranchingStrategy, int>)
-        model = new MODEL_TYPE(BranchingStrategy::pseudo, NUM_SCENARIOS);
-    else
-        model = new MODEL_TYPE(BranchingStrategy::pseudo);
-    std::cout << "Model config: scenarios=" << NUM_SCENARIOS << ", UBD=" << PROVIDED_UBD << ", tol=" << TOLERANCE << std::endl;
+    if (name=="ex844") model=new Ex844Model(BranchingStrategy::pseudo,num_scenarios);
+    else if (name=="process") model=new ProcessModel(BranchingStrategy::pseudo,num_scenarios);
+    else if (name=="ex722") model=new Ex722Model(BranchingStrategy::pseudo,num_scenarios);
+    else { std::cerr<<"unknown model "<<name<<std::endl; return 1; }
+    if (static_cast<int>(model->scenario_names.size())!=num_scenarios){
+        std::cerr<<name<<" has no "<<num_scenarios<<"-scenario version"<<std::endl; return 1;
+    }
+    if (std::string(argv[3])=="solve"){
+        insideAlgo central(GetRawPtr(model),ScenarioNames::SCENARIO1,INFINITY,true,UBDSolver::GUROBI);
+        std::cout<<"UBD is: "<<central.calculateUBD(&(central.rootNode()),1)<<std::endl;
+        return 0;
+    }
+    const double PROVIDED_UBD=std::stod(argv[3]);
+    const double TOLERANCE=std::stod(argv[4]);
+    std::cout << "Model config: " << name << ", scenarios=" << num_scenarios << ", UBD=" << PROVIDED_UBD << ", tol=" << TOLERANCE << std::endl;
     // for (auto scenario_name : model.scenario_names) {
     //     insideAlgo CZalgo(&model,scenario_name,INFINITY,false,UBDSolver::GUROBI); // provide UBD for outer layer
     //     std::cout<<"("<<CZalgo.model->perturb_coeffs[scenario_name][0]<<", "<<CZalgo.model->perturb_coeffs[scenario_name][1]<<", "<<-CZalgo.calculateLBD(&(CZalgo.activeNodes[0]), 1,false)<<")"<<std::endl;
@@ -66,16 +80,11 @@ int main(int argc, char* argv[]) {
     CZalgo.sb_node_limit=0;     // inner trees: strong branching only at the root (insideAlgo::solve); no probing at any branching afterwards
     CZalgo.solve(TOLERANCE);
 
-    // *************uncooment this part to get the provided_UBD after you change problem
-    //insideAlgo CZalgo(GetRawPtr(model),ScenarioNames::SCENARIO1,INFINITY,true,UBDSolver::GUROBI); // provide UBD for outer layer
-    //std::cout << "UBD is: "<<CZalgo.calculateUBD(&(CZalgo.activeNodes[0]), 1)<<std::endl; // calculate LBD for root node before starting the algorithm, this is important for strong branching to have a good initial LBD for weight update when infeasible
-    // ***********************
-
-    // {
-    //     std::ofstream os(argv[1]);
-    //     cereal::JSONOutputArchive oarchive(os);
-    //     oarchive(cereal::make_nvp("outsideAlgo", CZalgo));
-    // }
+    if (argc>5){
+        std::ofstream os(argv[5]);
+        cereal::JSONOutputArchive oarchive(os);
+        oarchive(cereal::make_nvp("outsideAlgo", CZalgo));
+    }
     return 0;
 }
 

@@ -67,7 +67,15 @@ class outsideAlgo:public Algo<BBNode>{
         int sb_node_limit=10; // forwarded to every insideAlgo
         bool override_inside_strategy=false; // true: every insideAlgo uses inside_strategy instead of model->branching_strategy (outer layer unaffected)
         BranchingStrategy inside_strategy=BranchingStrategy::pseudo; // e.g. BranchingStrategy::relwidth skips inner strong branching/probing and branches on the largest relative width
-        bool inherit_scenario_child=true; // CZ: per scenario, the child box containing the parent's incumbent inherits the parent's scenario LBD and skips the inner solve
+        // h_s (see HsFit.h): the root runs root_rounds rounds of (solve all scenarios, refit theta);
+        // every other node solves once with its parent's theta and refits once for its children.
+        HsFit hsfit;
+        int root_rounds=10;
+        static double refit_time; // CPLEX time of the theta LPs, also included in insideAlgo::lbd_calculation_time
+        static int refit_count;
+        double solveScenarios(BBNode* node,const HsFit::Theta& theta,double tolerance); // sum of scenario LBDs, adds points to the pool
+        bool refitTheta(const HsFit::Theta& centre,double delta,BBNode* node,HsFit::Theta& result);
+        void calculateRootLBD(BBNode* node,double tolerance);
         std::vector<double> LBD_values_records;
         std::vector<int> LBD_calculation_records;
         std::vector<double> LBD_calculation_time_records;
@@ -83,6 +91,8 @@ class outsideAlgo:public Algo<BBNode>{
         template<class Archive>
         void serialize(Archive& ar) {
             ar(
+               cereal::make_nvp("refit_time", refit_time),
+               cereal::make_nvp("refit_count", refit_count),
                cereal::make_nvp("LBD_calculation_records", LBD_calculation_records),
                cereal::make_nvp("first_stage_IX_record", first_stage_IX_record),
                cereal::make_nvp("LBD_values_records", LBD_values_records),
@@ -114,6 +124,8 @@ class insideAlgo:public Algo<xBBNode>{
         int ubd_every_k_nodes=1; // local UBD solve at the root and at every k-th child node (1 = every node)
         bool ubd_root_only=false; // true: local UBD solve at the inner root only (with ubd_solver), never at child nodes; overrides ubd_every_k_nodes
         int ubd_node_counter=0; // children seen so far in this tree, used for the every-k-th test
+        HsTerm hs_term; // added to the scenario objective (lower and upper bound); empty = none
+        void addHsTerm(); // call right after buildDAG()
         std::vector<double> incumbent_x; // all-variable point that achieved incumbentUBD (empty if none)
         double incumbentUBD=INFINITY; // best UBD found by any calculateUBD call in this tree, kept even after its node is fathomed or branched
         bool last_ubd_proved_infeasible=false; // set by calculateUBD: the (global) Gurobi solve reported INFEASIBLE or INF_OR_UNBD, i.e. no feasible point in this node's box (never set by Ipopt: a local failure proves nothing)
