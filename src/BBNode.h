@@ -8,6 +8,7 @@
 #include <Crappy_Fuzzy_Problem_Library/STModel.h>
 #include <src/BBHeuristic.h>
 #include <src/HsFit.h>
+#include <memory>
 #include <cereal/archives/json.hpp>
 #include <cereal/types/vector.hpp>
 #include <cereal/types/map.hpp>
@@ -32,6 +33,7 @@ class BBNode : public Node {
         std::vector<double> scenario_LBDs; // record LBD for each scenario for this node
         HsFit::Theta theta;          // weights this node is solved with; after calculateLBD: weights its children start from
         HsFit::Theta theta_accepted; // last weights whose total was not below the parent's bound (LP centre if a solve is worse)
+        HsFit::Theta theta_tested;   // weights the latest solve of this node (at the root: its best round) actually used
         static int node_counter;
 
 

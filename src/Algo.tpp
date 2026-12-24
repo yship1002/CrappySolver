@@ -41,6 +41,7 @@ outsideAlgo::outsideAlgo(STModel* model,double provided_UBD,UBDSolver solver) : 
     this->hsfit=HsFit(model->first_stage_IX,S,std::max(std::abs(provided_UBD),1.0)/S); // sigma = |UBD|/S
     this->rootNode().theta=this->hsfit.zero();
     this->rootNode().theta_accepted=this->hsfit.zero();
+    this->root_box=model->first_stage_IX;
 }
 double outsideAlgo::cheatstrongbranching(BBNode* node,double tolerance){
     double new_LBD=0.0;
@@ -109,10 +110,12 @@ int outsideAlgo::branchNodeAtIdx(NodeIt it,double tolerance) {
     BBNode child2 = cur; // Copy current node
     BBNode::node_counter++; // Increment node index for child nodes
     child2.node_id = BBNode::node_counter; // Assign unique ID to child2
-    int branch_idx = cur.branchheuristic.getBranchingVarIndex(cur.first_stage_IX);
+    int branch_idx=0;
+    double range=0.0;
+    branch_idx = cur.branchheuristic.getBranchingVarIndex(cur.first_stage_IX);
     std::cout<<"Branching on first stage variable index: "<<branch_idx<<std::endl;
     double branch_point = cur.branchheuristic.getBranchingPoint(branch_idx,cur.first_stage_IX,cur.second_stage_IX);
-    double range=branch_point-cur.first_stage_IX[branch_idx].l();
+    range=branch_point-cur.first_stage_IX[branch_idx].l();
     child1.first_stage_IX[branch_idx] = mc::Interval(cur.first_stage_IX[branch_idx].l(), branch_point);
     child2.first_stage_IX[branch_idx] = mc::Interval(branch_point, cur.first_stage_IX[branch_idx].u());
 
@@ -227,7 +230,7 @@ double outsideAlgo::solveScenarios(BBNode* node,const HsFit::Theta& theta,double
             return INFINITY;
         }
         totalLBD += scenario_LBD;
-        if (inneralgo.incumbentUBD<INFINITY){
+        if (this->add_pool_points && inneralgo.incumbentUBD<INFINITY){
             this->hsfit.addPoint(inneralgo.hs_term,w,inneralgo.incumbent_x,inneralgo.incumbentUBD);
         }
     }
@@ -244,19 +247,62 @@ bool outsideAlgo::refitTheta(const HsFit::Theta& centre,double delta,BBNode* nod
     }
     return ok;
 }
+std::string outsideAlgo::rootKey(double tolerance) const{
+    std::ostringstream key;
+    key.precision(17);
+    key<<"linear scenarios "<<this->model->scenario_names.size()<<" UBD "<<this->bestUBD<<" tol "<<tolerance<<" rounds "<<this->root_rounds<<" box";
+    for (const auto& x : this->root_box) key<<" "<<x.l()<<" "<<x.u();
+    return key.str();
+}
+void outsideAlgo::saveRoot(const BBNode& node,double tolerance) const{
+    std::ofstream out(this->root_file);
+    out.precision(17);
+    out<<this->rootKey(tolerance)<<"\n"<<node.LBD<<"\n"<<node.theta.w.size();
+    for (double v : node.theta.w) out<<" "<<v;
+    out<<"\n"<<node.scenario_LBDs.size();
+    for (double v : node.scenario_LBDs) out<<" "<<v;
+    out<<"\n";
+    this->hsfit.savePool(out);
+    std::cout<<"Root checkpoint written to "<<this->root_file<<std::endl;
+}
+bool outsideAlgo::loadRoot(BBNode* node,double tolerance){
+    std::ifstream in(this->root_file);
+    if (!in) return false;
+    std::string key;
+    std::getline(in,key);
+    if (key!=this->rootKey(tolerance)) throw std::runtime_error("root checkpoint "+this->root_file+" belongs to another problem or setting");
+    size_t count=0;
+    in>>node->LBD>>count;
+    node->theta.w.assign(count,0.0);
+    for (double& v : node->theta.w) in>>v;
+    in>>count;
+    node->scenario_LBDs.assign(count,0.0);
+    for (double& v : node->scenario_LBDs) in>>v;
+    if (!this->hsfit.loadPool(in)) throw std::runtime_error("root checkpoint "+this->root_file+" is incomplete");
+    node->theta_accepted=node->theta;
+    node->theta_tested=node->theta;
+    std::cout<<"Root read from "<<this->root_file<<": LBD "<<node->LBD<<", pool "<<this->hsfit.poolSize()<<" points"<<std::endl;
+    return true;
+}
 void outsideAlgo::calculateRootLBD(BBNode* node,double tolerance){
+    if (!this->root_file.empty()){
+        if (this->loadRoot(node,tolerance)) return;
+    }
     HsFit::Theta theta=node->theta, best_theta=node->theta;
     double best=-INFINITY, delta=1.0;
-    for (int r=1;r<=this->root_rounds;r++){
+    const auto root_start=std::chrono::steady_clock::now();
+    for (int r=1;this->root_seconds>0 || r<=this->root_rounds;r++){
         const double total=this->solveScenarios(node,theta,tolerance);
+        const double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-root_start).count();
+        const bool last= this->root_seconds>0 ? elapsed>=this->root_seconds : r==this->root_rounds;
         const bool improved=total>best;
         if (improved){
             best=total;
             best_theta=theta;
         }
         if (r>1) delta=improved ? std::min(2*delta,8.0) : std::max(delta/2,0.05); // trust region
-        std::cout<<"Root round "<<r<<": total "<<total<<", best "<<best<<", delta "<<delta<<std::endl;
-        if (total==INFINITY || r==this->root_rounds) break;
+        std::cout<<"Root round "<<r<<": total "<<total<<", best "<<best<<", delta "<<delta<<", elapsed "<<elapsed<<" s"<<std::endl;
+        if (total==INFINITY || last) break;
         HsFit::Theta next;
         if (!this->refitTheta(best_theta,delta,node,next)) break;
         theta=next;
@@ -264,23 +310,37 @@ void outsideAlgo::calculateRootLBD(BBNode* node,double tolerance){
     node->LBD=best;
     node->theta=best_theta;
     node->theta_accepted=best_theta;
+    node->theta_tested=best_theta;
+    if (!this->root_file.empty()) this->saveRoot(*node,tolerance);
 }
 double outsideAlgo::calculateLBD(BBNode* node,double tolerance,bool verbose) {
     // child node: one solve with the parent's theta, then one refit for its own children
     const double parent_LBD=node->LBD;
-    const HsFit::Theta solved=node->theta;
+    const HsFit::Theta solved=node->theta; // the parent's theta
+    double with_parent_theta=0.0;
+    if (this->compare_theta){
+        BBNode copy=*node; // same box; nothing of this solve reaches the search
+        this->add_pool_points=false;
+        with_parent_theta=this->solveScenarios(&copy,node->theta_tested,tolerance);
+        this->add_pool_points=true;
+    }
     const double total=this->solveScenarios(node,solved,tolerance);
     if (total==INFINITY){
         node->LBD=INFINITY;
         return INFINITY;
     }
     node->LBD=std::max(total,parent_LBD);
+    if (this->compare_theta) std::cout<<"Compare: parent bound "<<parent_LBD<<" | A (parent theta) "<<with_parent_theta<<" | B (refit theta) "<<total<<std::endl;
+    node->theta_tested=solved;
     std::cout<<"Node total "<<total<<", parent bound "<<parent_LBD<<", node bound "<<node->LBD<<std::endl;
     const HsFit::Theta centre= total>=parent_LBD ? solved : node->theta_accepted;
     node->theta_accepted=centre;
-    HsFit::Theta next;
-    this->refitTheta(centre,1.0,node,next); // next == centre if no refit was possible
-    node->theta=next;
+    if (this->fix_child_theta) node->theta=solved;
+    else {
+        HsFit::Theta next;
+        this->refitTheta(centre,1.0,node,next); // next == centre if no refit was possible
+        node->theta=next;
+    }
     return node->LBD;
 }
 void outsideAlgo::printFirstStageIX(BBNode* node){
@@ -308,8 +368,15 @@ double outsideAlgo::solve(double tolerance) {
     this->first_stage_IX_record.push_back(initial_first_stage_IX_record);
     this->LBD_values_records.push_back(this->rootNode().LBD); // record LBD value for root node
     this->LBD_calculation_time_records.push_back(insideAlgo::lbd_calculation_time-initial_lbd_calculation_time); // record LBD calculation time for root node
-    
-    
+    if (this->root_only){
+        const std::chrono::duration<double> wall=std::chrono::high_resolution_clock::now()-start;
+        std::cout<<"Root only: UBD "<<this->bestUBD<<", LBD "<<this->worstLBD<<", Gap "<<this->bestUBD-this->worstLBD<<", Total Wall Time: "<<wall.count()<<" seconds"<<std::endl;
+        std::cout<<"LBD time "<<insideAlgo::lbd_calculation_time<<" (count "<<insideAlgo::lbd_calculation_count<<"), LBD SB time "<<insideAlgo::sb_lbd_calculation_time
+                 <<" (count "<<insideAlgo::sb_lbd_calculation_count<<"), UBD time "<<insideAlgo::ubd_calculation_time<<" (count "<<insideAlgo::ubd_calculation_count
+                 <<"), refit LP time "<<outsideAlgo::refit_time<<" ("<<outsideAlgo::refit_count<<" refits)"<<std::endl;
+        return this->worstLBD;
+    }
+
     if (this->rootNode().branchheuristic.strategy==BranchingStrategy::pseudo){
         insideAlgo::StrongBranchingScope sb_scope; // LBD solves in here go to the sb_* counters
         std::cout<<"========================================"<<std::endl;
@@ -731,19 +798,19 @@ int insideAlgo::branchNodeAtIdx(NodeIt it,double tolerance) {
     this->insertNode(std::move(child2));
     return branch_idx;
 }
-void insideAlgo::addHsTerm(){
+// d_s is linear, so the same expression goes into the relaxation and into the global Gurobi solve
+void insideAlgo::addHsToLP(const xBBNode& node,IloEnv& env,IloModel& model,IloObjective& obj,IloNumVarArray& x){
     if (this->hs_term.empty()) return;
-    const ScenarioNames s=this->model->scenario_name;
-    std::vector<mc::FFVar>& X=this->model->X[s];
-    mc::FFVar objective=this->model->F[s][0];
-    for (size_t i=0;i<this->hs_term.B.size();i++){
-        const double B=this->hs_term.B[i], G=this->hs_term.G[i];
-        if (B==0.0 && G==0.0) continue;
-        mc::FFVar u=(X[i]-this->hs_term.lower[i])*(1.0/this->hs_term.width[i]);
-        if (B!=0.0) objective=objective+B*u;
-        if (G!=0.0) objective=objective+G*pow(u,2);
-    }
-    this->model->F[s][0]=objective; // newest DAG node, so it stays the last LP column
+    for (size_t i=0;i<this->hs_term.slope.size();i++) obj.setLinearCoef(x[i],this->hs_term.slope[i]);
+    obj.setConstant(this->hs_term.constant);
+}
+void insideAlgo::addHsToMINLP(GRBModel& grbmodel){
+    if (this->hs_term.empty()) return;
+    grbmodel.update();
+    GRBLinExpr expr=this->hs_term.constant;
+    for (size_t i=0;i<this->hs_term.slope.size();i++) expr+=this->hs_term.slope[i]*grbmodel.getVarByName("x"+std::to_string(i));
+    GRBVar d=grbmodel.addVar(-GRB_INFINITY,GRB_INFINITY,1.0,GRB_CONTINUOUS,"hs");
+    grbmodel.addConstr(d==expr);
 }
 double insideAlgo::calculateLBD(xBBNode* node,double tolerance,bool verbose) {
     if (insideAlgo::in_strong_branching){
@@ -757,7 +824,6 @@ double insideAlgo::calculateLBD(xBBNode* node,double tolerance,bool verbose) {
     this->model->clearDAG(); // remove the previous DAG to avoid interference
     if (!this->solvefullModel){
         this->model->buildDAG();
-        this->addHsTerm();
     }else{
         this->model->buildFullModelDAG();
     }
@@ -773,6 +839,7 @@ double insideAlgo::calculateLBD(xBBNode* node,double tolerance,bool verbose) {
         IloObjective obj (env);
         IloNumVarArray x(env);
         this->model->generateLP(&env,&cplexmodel,&c,&obj,&x);
+        this->addHsToLP(*node,env,cplexmodel,obj,x);
         IloCplex cplex(cplexmodel);
         cplex.setParam(IloCplex::Param::ClockType, 2);
         cplex.setParam(IloCplex::Param::Simplex::Tolerances::Optimality, 1e-4);
@@ -949,13 +1016,12 @@ double insideAlgo::calculateUBD(xBBNode* node,double tolerance) {
     this->model->clearDAG(); // remove the previous DAG to avoid interference
     if (!this->solvefullModel){
         this->model->buildDAG();
-        this->addHsTerm();
     }else{
         this->model->buildFullModelDAG();
     }
 
     if (this->ubd_solver == UBDSolver::IPOPT){
-        if (!this->hs_term.empty()) throw std::runtime_error("h_s needs UBDSolver::GUROBI: the Ipopt clone rebuilds the DAG without the term");
+        if (!this->hs_term.empty()) throw std::runtime_error("h_s needs UBDSolver::GUROBI: the term is not added to the Ipopt problem");
         Ipopt::SmartPtr<Ipopt::TNLP> mynlp = this->model->clone();
         STModel* sm = dynamic_cast<STModel*>(Ipopt::GetRawPtr(mynlp));
 
@@ -1014,6 +1080,7 @@ double insideAlgo::calculateUBD(xBBNode* node,double tolerance) {
         try {
             GRBModel grbmodel = GRBModel(env);
             this->model->generateMINLP(&grbmodel);
+            this->addHsToMINLP(grbmodel);
             grbmodel.set(GRB_IntParam_NonConvex, 2);
             grbmodel.set(GRB_DoubleParam_OptimalityTol, 1e-4);
             grbmodel.set(GRB_DoubleParam_FeasibilityTol, 1e-4); // tightened from 1e-4 so the global UBD solve returns a near-identical incumbent across machines/Gurobi versions

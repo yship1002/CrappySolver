@@ -4,15 +4,6 @@
 #include <chrono>
 #include <iostream>
 
-double HsTerm::value(const std::vector<double>& y) const {
-    double total=0.0;
-    for (size_t i=0;i<B.size();i++){
-        const double u=(y[i]-lower[i])/width[i];
-        total+=B[i]*u+G[i]*u*u;
-    }
-    return total;
-}
-
 HsFit::HsFit(const std::vector<mc::Interval>& root_box, int num_scenarios, double sigma_)
     : S(num_scenarios), n(static_cast<int>(root_box.size())), sigma(sigma_) {
     for (const auto& iv : root_box){
@@ -23,16 +14,13 @@ HsFit::HsFit(const std::vector<mc::Interval>& root_box, int num_scenarios, doubl
 
 HsTerm HsFit::term(const Theta& theta, int s) const {
     HsTerm t;
-    t.lower=lower;
-    t.width=width;
-    t.B.assign(n,0.0);
-    t.G.assign(n,0.0);
-    for (int p=0;p<2*n;p++){
+    if (std::all_of(theta.w.begin(),theta.w.end(),[](double v){ return v==0.0; })) return t; // zero weights: no term
+    t.slope.assign(n,0.0);
+    for (int i=0;i<n;i++){
         double mean=0.0;
-        for (int r=0;r<S;r++) mean+=theta[r*2*n+p];
-        mean/=S;
-        const double coeff=sigma*(mean-theta[s*2*n+p]);
-        (p<n ? t.B[p] : t.G[p-n])=coeff;
+        for (int r=0;r<S;r++) mean+=theta.w[r*n+i]/S;
+        t.slope[i]=sigma*(mean-theta.w[s*n+i])/width[i];
+        t.constant-=t.slope[i]*lower[i];
     }
     return t;
 }
@@ -42,7 +30,7 @@ void HsFit::addPoint(const HsTerm& term, int s, const std::vector<double>& x, do
     HsPoint pt;
     pt.scenario=s;
     pt.y.assign(x.begin(),x.begin()+n);
-    pt.f=ubd-term.value(pt.y);
+    pt.f=ubd-(term.empty()?0.0:term.value(pt.y));
     pool.push_back(std::move(pt));
 }
 
@@ -70,30 +58,25 @@ bool HsFit::refit(const Theta& centre, double delta, const std::vector<mc::Inter
     bool ok=false;
     try{
         IloNumVarArray th(env), tau(env);
-        for (size_t j=0;j<centre.size();j++){
-            th.add(IloNumVar(env, std::max(-theta_max,centre[j]-delta), std::min(theta_max,centre[j]+delta)));
-        }
+        for (double w : centre.w) th.add(IloNumVar(env, std::max(-theta_max,w-delta), std::min(theta_max,w+delta)));
         for (int s=0;s<S;s++) tau.add(IloNumVar(env,-IloInfinity,IloInfinity));
         IloModel model(env);
         IloRangeArray rows(env);
-        // sum_s theta_s = 0 makes mean_t h_t vanish, so d_s = -h_s and each row only holds scenario s's own weights
+        // tau_s + h_s(y_k) - mean_t h_t(y_k) <= f_k
         for (const HsPoint* pt : inside){
             IloExpr lhs(env);
             lhs+=tau[pt->scenario];
             for (int i=0;i<n;i++){
                 const double u=(pt->y[i]-lower[i])/width[i];
-                lhs+=u*th[pt->scenario*2*n+i];
-                lhs+=u*u*th[pt->scenario*2*n+n+i];
+                for (int r=0;r<S;r++){
+                    const double share=(r==pt->scenario?1.0:0.0)-1.0/S;
+                    lhs+=share*u*th[r*n+i];
+                }
             }
             rows.add(lhs<=pt->f/sigma); // LP is in units of sigma
             lhs.end();
         }
-        for (int p=0;p<2*n;p++){
-            IloExpr sum(env);
-            for (int s=0;s<S;s++) sum+=th[s*2*n+p];
-            rows.add(sum==0.0);
-            sum.end();
-        }
+        model.add(th);
         model.add(rows);
         model.add(IloMaximize(env,IloSum(tau)));
 
@@ -108,7 +91,7 @@ bool HsFit::refit(const Theta& centre, double delta, const std::vector<mc::Inter
         if (cplex.getStatus()==IloAlgorithm::Optimal){
             IloNumArray vals(env);
             cplex.getValues(vals,th);
-            for (size_t j=0;j<result.size();j++) result[j]=vals[j];
+            for (size_t j=0;j<result.w.size();j++) result.w[j]=vals[j];
             predicted=sigma*cplex.getObjValue();
             ok=true;
         }else{
@@ -119,4 +102,25 @@ bool HsFit::refit(const Theta& centre, double delta, const std::vector<mc::Inter
     }
     env.end();
     return ok;
+}
+
+void HsFit::savePool(std::ostream& out) const{
+    out<<pool.size()<<"\n";
+    for (const auto& p : pool){
+        out<<p.scenario<<" "<<p.f<<" "<<p.y.size();
+        for (double v : p.y) out<<" "<<v;
+        out<<"\n";
+    }
+}
+bool HsFit::loadPool(std::istream& in){
+    size_t count=0;
+    if (!(in>>count)) return false;
+    pool.assign(count,HsPoint{});
+    for (auto& p : pool){
+        size_t m=0;
+        if (!(in>>p.scenario>>p.f>>m)) return false;
+        p.y.assign(m,0.0);
+        for (double& v : p.y) in>>v;
+    }
+    return static_cast<bool>(in);
 }

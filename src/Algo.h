@@ -14,6 +14,10 @@
 #include "ilcplex/ilocplex.h"
 #include "gurobi_c++.h"
 #include <chrono>
+#include <fstream>
+#include <string>
+#include <sstream>
+#include <stdexcept>
 enum class UBDSolver
 {
     GUROBI,
@@ -71,11 +75,22 @@ class outsideAlgo:public Algo<BBNode>{
         // every other node solves once with its parent's theta and refits once for its children.
         HsFit hsfit;
         int root_rounds=10;
+        bool root_only=false; // stop after the root rounds: no outer strong branching, no branching
+        double root_seconds=0.0; // >0: ignore root_rounds and stop after the first round that ends past this wall time
         static double refit_time; // CPLEX time of the theta LPs, also included in insideAlgo::lbd_calculation_time
         static int refit_count;
         double solveScenarios(BBNode* node,const HsFit::Theta& theta,double tolerance); // sum of scenario LBDs, adds points to the pool
+        bool compare_theta=false; // diagnostic: solve each child also with the parent's tested theta (result only printed)
+        bool add_pool_points=true; // false during that extra solve, so that it cannot change the refit
+        std::vector<mc::Interval> root_box;
         bool refitTheta(const HsFit::Theta& centre,double delta,BBNode* node,HsFit::Theta& result);
         void calculateRootLBD(BBNode* node,double tolerance);
+        // root checkpoint: if root_file exists the root rounds are skipped and read from it, else it is written
+        std::string root_file;
+        bool fix_child_theta=false; // children keep the theta they were solved with (no refit below the root)
+        std::string rootKey(double tolerance) const; // what a checkpoint must match
+        bool loadRoot(BBNode* node,double tolerance);
+        void saveRoot(const BBNode& node,double tolerance) const;
         std::vector<double> LBD_values_records;
         std::vector<int> LBD_calculation_records;
         std::vector<double> LBD_calculation_time_records;
@@ -125,7 +140,8 @@ class insideAlgo:public Algo<xBBNode>{
         bool ubd_root_only=false; // true: local UBD solve at the inner root only (with ubd_solver), never at child nodes; overrides ubd_every_k_nodes
         int ubd_node_counter=0; // children seen so far in this tree, used for the every-k-th test
         HsTerm hs_term; // added to the scenario objective (lower and upper bound); empty = none
-        void addHsTerm(); // call right after buildDAG()
+        void addHsToLP(const xBBNode& node,IloEnv& env,IloModel& model,IloObjective& obj,IloNumVarArray& x); // after generateLP
+        void addHsToMINLP(GRBModel& grbmodel); // after generateMINLP
         std::vector<double> incumbent_x; // all-variable point that achieved incumbentUBD (empty if none)
         double incumbentUBD=INFINITY; // best UBD found by any calculateUBD call in this tree, kept even after its node is fathomed or branched
         bool last_ubd_proved_infeasible=false; // set by calculateUBD: the (global) Gurobi solve reported INFEASIBLE or INF_OR_UNBD, i.e. no feasible point in this node's box (never set by Ipopt: a local failure proves nothing)

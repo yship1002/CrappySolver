@@ -2,8 +2,11 @@
 #include "src/BBNode.h"
 #include <fstream>
 #include <string>
+#include <sstream>
 // The model is chosen at run time (see the usage message in main).
 #include <Crappy_Fuzzy_Problem_Library/Ex722.h>
+#include <Crappy_Fuzzy_Problem_Library/EDUnits.h>
+#include <Crappy_Fuzzy_Problem_Library/EDUnits_nocp.h>
 #include <Crappy_Fuzzy_Problem_Library/ProcessModel.h>
 #include <Crappy_Fuzzy_Problem_Library/Ex844.h>
 #include <cereal/types/vector.hpp>
@@ -40,11 +43,11 @@ int main(int argc, char* argv[]) {
     //Edunits:58240 (58216.75904279342+13.16696553855068+10.649036512259626)
     //edunits_nocp:56844
 
-    // usage: test <ex844|process|ex722> <scenarios> <provided UBD> <absolute tolerance> [records.json]
-    //        test <ex844|process|ex722> <scenarios> solve        (centralized Gurobi solve, prints the reference UBD)
+    // usage: test <ex844|process|ex722|edunits|edunits_nocp> <scenarios> <provided UBD> <absolute tolerance> [records.json]
+    //        test <ex844|process|ex722|edunits|edunits_nocp> <scenarios> solve        (centralized Gurobi solve, prints the reference UBD)
     if (argc<4 || (std::string(argv[3])!="solve" && argc<5)){
-        std::cerr<<"usage: "<<argv[0]<<" <ex844|process|ex722> <scenarios> <UBD> <tolerance> [records.json]\n"
-                 <<"       "<<argv[0]<<" <ex844|process|ex722> <scenarios> solve"<<std::endl;
+        std::cerr<<"usage: "<<argv[0]<<" <ex844|process|ex722|edunits|edunits_nocp> <scenarios> <UBD> <tolerance> [records.json]\n"
+                 <<"       "<<argv[0]<<" <ex844|process|ex722|edunits|edunits_nocp> <scenarios> solve"<<std::endl;
         return 1;
     }
     const std::string name=argv[1];
@@ -53,6 +56,8 @@ int main(int argc, char* argv[]) {
     if (name=="ex844") model=new Ex844Model(BranchingStrategy::pseudo,num_scenarios);
     else if (name=="process") model=new ProcessModel(BranchingStrategy::pseudo,num_scenarios);
     else if (name=="ex722") model=new Ex722Model(BranchingStrategy::pseudo,num_scenarios);
+    else if (name=="edunits") model=new EDUnits(BranchingStrategy::pseudo); // 3 units = 3 scenarios
+    else if (name=="edunits_nocp") model=new EDUnits_nocp(BranchingStrategy::pseudo);
     else { std::cerr<<"unknown model "<<name<<std::endl; return 1; }
     if (static_cast<int>(model->scenario_names.size())!=num_scenarios){
         std::cerr<<name<<" has no "<<num_scenarios<<"-scenario version"<<std::endl; return 1;
@@ -60,6 +65,9 @@ int main(int argc, char* argv[]) {
     if (std::string(argv[3])=="solve"){
         insideAlgo central(GetRawPtr(model),ScenarioNames::SCENARIO1,INFINITY,true,UBDSolver::GUROBI);
         std::cout<<"UBD is: "<<central.calculateUBD(&(central.rootNode()),1)<<std::endl;
+        std::cout<<"First stage solution:";
+        for (size_t i=0;i<central.rootNode().first_stage_IX.size() && i<central.rootNode().UBD_solution.size();i++) std::cout<<" "<<central.rootNode().UBD_solution[i];
+        std::cout<<std::endl;
         return 0;
     }
     const double PROVIDED_UBD=std::stod(argv[3]);
@@ -78,6 +86,15 @@ int main(int argc, char* argv[]) {
     CZalgo.override_inside_strategy=true;                       // inner solver branching heuristic (outer layer keeps the model's strategy)
     CZalgo.inside_strategy=BranchingStrategy::pseudo;        // relwidth: no inner strong branching, branch on largest relative width; pseudo: reliability/pseudocost
     CZalgo.sb_node_limit=0;     // inner trees: strong branching only at the root (insideAlgo::solve); no probing at any branching afterwards
+    CZalgo.compare_theta=std::getenv("HS_COMPARE_THETA")!=nullptr;
+    if (const char* file=std::getenv("HS_ROOT_FILE")) CZalgo.root_file=file;
+    if (const char* text=std::getenv("HS_ROOT_ROUNDS")) CZalgo.root_rounds=std::stoi(text);
+    if (const char* text=std::getenv("HS_ROOT_SECONDS")) CZalgo.root_seconds=std::stod(text);
+    if (CZalgo.root_seconds>0) std::cout<<"Root: run rounds until "<<CZalgo.root_seconds<<" s"<<std::endl;
+    CZalgo.fix_child_theta=std::getenv("HS_NO_CHILD_REFIT")!=nullptr;
+    std::cout<<"h_s: linear, child refit "<<(CZalgo.fix_child_theta?"off":"on")<<std::endl;
+    CZalgo.root_only=std::getenv("HS_ROOT_ONLY")!=nullptr;
+    if (CZalgo.root_only) std::cout<<"Root node only: "<<CZalgo.root_rounds<<" rounds"<<std::endl;
     CZalgo.solve(TOLERANCE);
 
     if (argc>5){
